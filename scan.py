@@ -337,9 +337,7 @@ def _scan(
 
 
 @triton.jit(do_not_specialize=["H", "N"])
-def _read(
-    X, B, A, Y, M, O, H, N, BH, D: tl.constexpr, V: tl.constexpr, MIX: tl.constexpr
-):
+def _read(X, B, A, Y, M, O, H, N, D: tl.constexpr, V: tl.constexpr, MIX: tl.constexpr):
     p = tl.program_id(0)
     t = tl.arange(0, 64)
     v = tl.arange(0, V)
@@ -347,7 +345,9 @@ def _read(
     z = (tl.full((64, V), 0.0, tl.float32), tl.full((64, V), 0.0, tl.float32))
     for l in tl.range(0, D // 32, num_stages=1):
         d = l * 32 + tl.arange(0, 32)
-        bi = ((p % N * BH + p // N) * V + v[:, None]) * D + d[None, :]
+        bi = ((p % N * (tl.num_programs(0) // N) + p // N) * V + v[:, None]) * D + d[
+            None, :
+        ]
         x = _get(X, i * D + d[None, :])
         z = _add(z, _dot(x, _tr(_get(B, bi)), MIX))
     z = _scale(z, tl.load(M + p * 256 + 128 + t[:, None]))
@@ -423,7 +423,7 @@ def _forward(args: list[Tensor]) -> list[Tensor]:
         num_stages=1,
     )
     _gram[(p * 2,)](q, k, M, L, h, n, d, 0, mix, 32, num_warps=8)
-    _read[(p,)](q, B, L, Y, M, z, h, n, b * h, d, width, mix, num_warps=8)
+    _read[(p,)](q, B, L, Y, M, z, h, n, d, width, mix, num_warps=8)
     return _saved(x, z, B, M, Y, G, T, L, W)
 
 
@@ -569,7 +569,6 @@ def _features(
     J,
     Y,
     DB,
-    BH,
 ):
     TILE: tl.constexpr = 64 if MIX and D == 128 and V == 32 and not WRITE else 32
     # A single tile has no inter-tile reuse. Keep its original grid.y
@@ -583,7 +582,7 @@ def _features(
     v = tl.arange(0, V)
     i = _tokens(p, t, H, N)[:, None]
     j = i * D + d[None, :]
-    heads = BH
+    heads = tl.num_programs(0) // (D // TILE) // N
     bi = ((p % N * heads + p // N) * V + v[:, None]) * D + d[None, :]
     dz = _get(DZ, i * V + v[None, :])
     x = _scale(
@@ -674,7 +673,7 @@ def _backward(
     )
     del u, W
     X = _pair(z[0].shape, x)
-    _read[(p,)](k, B, G, Y, M, X, h, n, b * h, d, width, mix, num_warps=8)
+    _read[(p,)](k, B, G, Y, M, X, h, n, d, width, mix, num_warps=8)
     dq, dk, dv, da, dg, dw, _, _ = _unpack([torch.empty_like(u) for u in args])
     dx = _pair(z[0].shape, x)
     _controls[(p,)](
@@ -721,7 +720,6 @@ def _backward(
         J,
         Y,
         db,
-        b * h,
         num_warps=(2 if width == 16 else 4) if mix else 8,
     )
     _features[(p * d // 32,)](
@@ -741,7 +739,6 @@ def _backward(
         J,
         Y,
         db,
-        b * h,
         num_warps=4 if mix else 8,
     )
     return [*dq, *dk, *dv, da, *dg, dw, db[0][0].clone(), db[1][0].clone()]

@@ -7,4 +7,7 @@ export OMP_NUM_THREADS=2 RAYON_NUM_THREADS=12 PYTHONDONTWRITEBYTECODE=1
 mkdir -p /app/output /tmp/fw_cache
 df -h /app/output /tmp
 python3 -m pip install --disable-pip-version-check -q --no-cache-dir 'huggingface_hub>=0.34,<2' tokenizers==0.22.2 pyarrow requests
+# Isolate the SM90 kernel compiler used in the original validation.
+python3 -m pip install --disable-pip-version-check --target /tmp/kernel_compiler --no-deps --no-cache-dir -q triton==3.5.0
+export PYTHONPATH="/tmp/kernel_compiler:${PYTHONPATH:-}"
 exec python3 -u run.py

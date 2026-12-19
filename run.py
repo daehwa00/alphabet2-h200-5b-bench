@@ -107,6 +107,30 @@ def update(m, opt, raw, micro, lr):
     return None
 
 
+def trace_launches():
+    # Only during the first warm-up. Restore dispatch before timing.
+    from triton.runtime.jit import JITFunction
+
+    orig = JITFunction.run
+
+    def run(kernel, *args, **kwargs):
+        result = orig(kernel, *args, **kwargs)
+        try:
+            torch.cuda.synchronize()
+        except Exception as e:
+            raise RuntimeError(
+                "Launch failed in " + kernel.fn.__module__ + "." + kernel.fn.__name__
+            ) from e
+        return result
+
+    JITFunction.run = run
+
+    def end():
+        JITFunction.run = orig
+
+    return end
+
+
 def tune(name, raw):
     times = {}
     for size in (32, 64):
@@ -115,8 +139,11 @@ def tune(name, raw):
         torch.cuda.reset_peak_memory_stats()
         m = models.make(name, "cuda")
         opt = models.optimizer(m, PEAK)
+        restore = trace_launches()
         for j in range(5):
             hub.guard()
+            if j == 1:
+                restore()
             if j == 2:
                 torch.cuda.synchronize()
                 start = now()
@@ -373,8 +400,10 @@ def main():
     source = stream.Stream(train, 31 if PRE else STEPS)
     suite = pool.submit(lambda: bench.prepare(future.result()))
     if PRE:
+        restore = trace_launches()
         for name in models.NAMES:
             hub.emit("verify", model=name, **models.verify(models.make(name, "cuda")))
+        restore()
     val = await_ready(future)
     hub.emit("validation_ready", blocks=len(val), sha256=stream.digest(val))
     if PRE:
