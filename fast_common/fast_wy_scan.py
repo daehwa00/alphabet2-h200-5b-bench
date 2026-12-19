@@ -27,7 +27,7 @@ from scan import (
 from .tc_tiles import gram_read, key_grad
 
 
-TC_TILES = {"gram": (64, 4), "read": (64, 4), "key": (64, 4)}
+TC_TILES = {"gram": (64, 4)}
 
 DEFAULT_LIMIT = 524288
 
@@ -157,7 +157,10 @@ def _forward(args: list[Tensor], save: bool) -> list[Tensor]:
         gram_read[(p,)](q, k, M, L, B, Y, z, h, n, bk, True, num_warps=warps)
     else:
         _gram_tuned(q, k, M, L, h, n, d, 0, mix)
-        _read[(p,)](q, B, L, Y, M, z, h, n, d, width, mix, num_warps=cfg.get("read", 8))
+        _check("query Gram", x)
+        _read[(p,)](
+            q, B, L, Y, M, z, h, n, b * h, d, width, mix, num_warps=cfg.get("read", 8)
+        )
     _check("readout", x)
     return [*z, *B, M, *Y, *G, *T, *L, *W] if save else [*z, *B, M, *Y]
 
@@ -209,6 +212,7 @@ def _backward(
             num_warps=cfg.get("W", 4 if mix else 8),
         )
         _gram_tuned(q, k, M, L, h, n, d, 0, mix)
+        _check("query Gram", x)
     dz = tuple(u.contiguous() for u in grad[:2])
     db = _pair(B[0].shape, x, B[0].dtype)
     for j in range(2):
@@ -243,7 +247,9 @@ def _backward(
     )
     del u, W
     X = _pair(z[0].shape, x, z[0].dtype)
-    _read[(p,)](k, B, G, Y, M, X, h, n, d, width, mix, num_warps=cfg.get("read", 8))
+    _read[(p,)](
+        k, B, G, Y, M, X, h, n, b * h, d, width, mix, num_warps=cfg.get("read", 8)
+    )
     dq, dk, dv, da, dg, dw, _, _ = _unpack([torch.empty_like(u) for u in args])
     dx = _pair(z[0].shape, x, z[0].dtype)
     _controls[(p,)](
@@ -290,6 +296,7 @@ def _backward(
         J,
         Y,
         db,
+        b * h,
         num_warps=cfg.get("dq", 4 if mix else 8),
     )
     if x.dtype == torch.bfloat16 and TC_TILES.get("key"):
@@ -315,6 +322,7 @@ def _backward(
             J,
             Y,
             db,
+            b * h,
             num_warps=cfg.get("dk", 4 if mix else 8),
         )
     return [
