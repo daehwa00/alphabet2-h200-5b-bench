@@ -450,6 +450,9 @@ if __name__ == "__main__":
             hub.emit(
                 "error",
                 kind=type(e).__name__,
+                detail=str(e)[:400]
+                if isinstance(e, (AssertionError, RuntimeError))
+                else "",
                 trace=traceback.format_tb(e.__traceback__)[-4:],
             )
         except Exception:

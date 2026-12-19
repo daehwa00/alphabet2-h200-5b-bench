@@ -25,7 +25,7 @@ from scan import (
 )
 
 from .tc_tiles import gram_read, key_grad
-from .wy_tiles import sweep
+
 
 TC_TILES = {"gram": (64, 4), "read": (64, 4), "key": (64, 4)}
 
@@ -48,6 +48,14 @@ _GEOMETRY = {
     "controls": 4,
 }
 CONFIG = {b: _GEOMETRY.copy() for b in range(1, 33)}
+
+
+def _check(stage, x):
+    if x.shape[1] == 128:
+        try:
+            torch.cuda.synchronize()
+        except RuntimeError as e:
+            raise RuntimeError("GPU failure in " + stage) from e
 
 
 def _buffers(x, width):
@@ -74,15 +82,9 @@ def _buffers(x, width):
 
 
 def _run(grid, *params, num_warps, num_stages):
-    mixed, back = params[-3:-1]
-    cfg = CONFIG.get(params[0][0].size(0), {}) if mixed else {}
-    stages, warps = cfg.get("back" if back else "forward", (0, num_warps))
-    if params[0][0].dtype == torch.bfloat16:
-        stages, warps = (0, 2) if back and grid[0] >= 192 else (2, 4)
-    if stages:
-        sweep[grid](*params, stages, num_warps=warps, num_stages=stages)
-    else:
-        _scan[grid](*params, num_warps=warps, num_stages=num_stages)
+    # Avoid speculative pipeline loads on short, reset-heavy sequences.
+    warps = 2 if params[-2] and grid[0] >= 192 else num_warps
+    _scan[grid](*params, num_warps=warps, num_stages=1)
 
 
 def _gram_tuned(q, k, m, out, h, n, d, strict, mix):
@@ -111,17 +113,22 @@ def _forward(args: list[Tensor], save: bool) -> list[Tensor]:
     U = _pair((p, 64, width), x, Y[0].dtype)
     for j in range(2):
         B[j][0].zero_()
+    _check("features", x)
     _segments[(p,)](a, r, M, h, n)
+    _check("segments", x)
     if x.dtype == torch.bfloat16 and TC_TILES.get("gram"):
         bk, warps = TC_TILES["gram"]
         gram_read[(p,)](k, k, M, G, None, None, None, h, n, bk, False, num_warps=warps)
     else:
         _gram_tuned(k, k, M, G, h, n, d, 1, mix)
+    _check("gram", x)
     _inverse[(p,)](G, g, T, h, n, num_warps=cfg.get("inverse", 4))
+    _check("inverse", x)
     _basis[(p,)](T, v, g, w, M, U, h, n, width, False, mix, num_warps=cfg.get("U", 8))
     _basis[(p * d // 32,)](
         T, k, g, w, M, W, h, n, d, True, mix, num_warps=cfg.get("W", 4 if mix else 8)
     )
+    _check("basis", x)
     _run(
         (b * h, width // 16),
         k,
@@ -144,12 +151,14 @@ def _forward(args: list[Tensor], save: bool) -> list[Tensor]:
         num_warps=4,
         num_stages=1,
     )
+    _check("recurrence", x)
     if x.dtype == torch.bfloat16 and TC_TILES.get("read"):
         bk, warps = TC_TILES["read"]
         gram_read[(p,)](q, k, M, L, B, Y, z, h, n, bk, True, num_warps=warps)
     else:
         _gram_tuned(q, k, M, L, h, n, d, 0, mix)
         _read[(p,)](q, B, L, Y, M, z, h, n, d, width, mix, num_warps=cfg.get("read", 8))
+    _check("readout", x)
     return [*z, *B, M, *Y, *G, *T, *L, *W] if save else [*z, *B, M, *Y]
 
 
