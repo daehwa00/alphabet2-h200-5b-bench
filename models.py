@@ -5,13 +5,33 @@ from llama import Llama
 from reference import fp32
 from s6 import Init, count
 
-NAMES = ("s6_k0v0", "llama_45m")
+
+def sym():
+    m = Init("s6_k0v0")
+    with torch.no_grad():
+        for layer in m.blocks:
+            layer.up.weight = torch.nn.Parameter(
+                layer.up.weight.view(2, m.width, 512)[:, :768]
+                .flatten(0, 1)
+                .contiguous()
+            )
+            layer.down.weight = torch.nn.Parameter(
+                layer.down.weight[:, :768].contiguous() * (m.width / 768) ** 0.5
+            )
+            layer.up.out_features, layer.down.in_features = 1536, 768
+    m.width = 768
+    assert sum(layer.physics.h * 32 * 128 * 8 for layer in m.blocks) == 3145728
+    assert m.k0[1].out_features == 64
+    return m
+
+
+NAMES = ("sym128_decorr", "llama_45m")
 
 
 def make(name, device):
     torch.manual_seed(501)
-    m = Init(name) if name == NAMES[0] else Llama()
-    assert count(m) == (44509312 if name == NAMES[0] else 44708352)
+    m = sym() if name == NAMES[0] else Llama()
+    assert count(m) == (44251264 if name == NAMES[0] else 44708352)
     if device == "cuda" and name == NAMES[0]:
         from fast_s6.runtime import enable
 
@@ -34,6 +54,7 @@ def optimizer(m, lr):
         betas=(0.9, 0.95),
         eps=1e-8,
         fused=True,
+        capturable=isinstance(lr, torch.Tensor),
     )
 
 
@@ -116,11 +137,15 @@ def verify(m):
             layer.conv.weight[..., :3].normal_(0, 0.03)
     with torch.autocast(device.type, torch.bfloat16, enabled=gpu):
         a, b = [hidden(m, t, r, gpu) for t in (x, z)]
+        future = x.clone()
+        future[:, 47:] = torch.randint_like(x[:, 47:], 3, 32768)
+        future_leak = (hidden(m, future, r, gpu)[:, :47] - a[:, :47]).abs().max().item()
+        assert future_leak == 0, future_leak
     leak = (a[:, 65:] - b[:, 65:]).abs().max().item()
     assert leak == 0 and not torch.equal(a[:, :65], b[:, :65]), leak
     ref = hidden(m, x, r, False)
     rel = ((a.float() - ref).norm() / ref.norm()).item()
-    info = dict(leak=leak, relative_error=rel, params=count(m))
+    info = dict(leak=leak, future_leak=future_leak, relative_error=rel, params=count(m))
     assert rel < 0.15, info
     if gpu and not isinstance(m, Llama):
         parity = (ref - fp32(m, x, r, True)).abs().max().item()

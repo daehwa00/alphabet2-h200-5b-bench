@@ -21,23 +21,20 @@ from control import OUT, Hub, Stop
 from fast_common.fused_ce import linear_ce_sum
 from stream import BATCH
 
-PRE = os.environ["RUN_ID"] == "a2-5b-pre"
-PEAK = float(os.getenv("PEAK", "0.0006"))
-BUDGET = int(os.getenv("BILLIONS", "5")) * 10**9
-STEPS = math.ceil(BUDGET / BATCH)
-MICRO = {
-    k: int(os.getenv(v, "32"))
-    for k, v in zip(models.NAMES, ("S6_BATCH", "LLAMA_BATCH"))
-}
-SUMMARY = {
-    "budget": BUDGET,
-    "steps": STEPS,
-    "peak_lr": PEAK,
-    "micro": MICRO,
-    "preflight": PRE,
-    "models": {},
-}
-assert PEAK in (0.0006, 0.0004) and all(x in (32, 64) for x in MICRO.values())
+import dense, decorr, inline, hashlib
+from decorr import STEPS
+
+PRE = os.environ["RUN_ID"] == "a2-1b-pre"
+assert PRE or os.environ["RUN_ID"] == "a2-1b-main"
+PEAK = 6e-4
+BUDGET = 10**9
+MICRO = dict.fromkeys(models.NAMES, 64)
+GRAPH = os.environ.get("GRAPH") == "1"
+if not PRE:
+    assert os.environ.get("GRAPH") in ("0", "1")
+SUMMARY = dict(
+    budget=BUDGET, steps=STEPS, peak_lr=PEAK, micro=MICRO, preflight=PRE, models={}
+)
 
 
 def save_summary(status):
@@ -59,8 +56,7 @@ def save(obj, path):
 
 
 def lr_at(step):
-    if PRE:
-        return PEAK
+
     if step <= 400:
         return PEAK * step / 400
     return PEAK * (0.55 + 0.45 * math.cos(math.pi * (step - 400) / (STEPS - 400)))
@@ -70,41 +66,22 @@ def schedules(budget):
     def label(v):
         return f"{v // 10**9}B" if v % 10**9 == 0 else f"{v // 10**6}M"
 
-    marks = {
-        math.ceil(v / BATCH): label(v)
-        for v in (10**8, 500000000, 10**9, 2 * 10**9, budget)
-        if v <= budget
-    }
-    vals = set(marks) | {
-        math.ceil(v / BATCH) for v in range(250000000, budget + 1, 250000000)
-    }
-    return marks, vals
+    marks = {math.ceil(v / BATCH): label(v) for v in (10**8, 500000000, 10**9)}
+    return marks, set(marks) | {
+        math.ceil(v / BATCH) for v in (250000000, 750000000)
+    } | {decorr.FLAT}
 
 
 def objective(m, x, y, r):
     with torch.autocast("cuda", torch.bfloat16):
         h = models.hidden(m, x, r)
-        return linear_ce_sum(h, m.embed.weight, y, chunk=4096, tc_grad=True)
-
-
-def update(m, opt, raw, micro, lr):
-    opt.zero_grad(set_to_none=True)
-    for g in opt.param_groups:
-        g["lr"] = lr
-    x, y, r = stream.batch(raw.long().cuda())
-    n = y.ne(-100).sum()
-    total = 0.0
-    for i in range(0, 64, micro):
-        s = slice(i, i + micro)
-        loss = objective(m, x[s], y[s], r[s]) / n
-        loss.backward()
-        total += loss.detach()
-    norm = torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
-    loss, grad = torch.stack((total, norm)).tolist()
-    if math.isfinite(loss) and math.isfinite(grad):
-        opt.step()
-        return loss, grad
-    return None
+        return linear_ce_sum(
+            h,
+            m.embed.weight,
+            y,
+            chunk=8192 if not isinstance(m, models.Llama) else 4096,
+            tc_grad=True,
+        )
 
 
 def trace_launches():
@@ -131,34 +108,62 @@ def trace_launches():
     return end
 
 
-def tune(name, raw):
-    times = {}
-    for size in (32, 64):
-        gc.collect()
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        m = models.make(name, "cuda")
-        opt = models.optimizer(m, PEAK)
-        restore = trace_launches()
-        for j in range(5):
-            hub.guard()
-            if j == 1:
-                restore()
-            if j == 2:
-                torch.cuda.synchronize()
-                start = now()
-            assert update(m, opt, raw, size, PEAK) is not None
-        torch.cuda.synchronize()
-        times[size] = (now() - start) / 3
+def clear():
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+
+def compare(source, mode):
+    clear()
+    hub.emit("profile_start", mode=mode)
+    m = models.make(models.NAMES[0], "cuda")
+    eng = dense.Dense(m, mode == "graph", True, mode != "stored")
+    eng.prime(source.get(0, True))
+    losses = []
+    steps = 5 if mode == "stored" else 30
+    start = now()
+    for i in range(1, steps + 1):
+        hub.guard()
+        result = eng.update(source.get(i - 1, True), i, lr_at(i))
+        assert result and 0 < result["grad_norm"] < 100
+        losses.append(result["loss"])
+    dt = (now() - start) / steps
+    assert next(iter(eng.opt.state.values()))["step"].item() == steps
+    report = dict(
+        mode=mode,
+        steps=steps,
+        tok_per_sec=BATCH / dt,
+        seconds=dt,
+        losses=losses,
+        **eng.summary(),
+    )
+    hub.emit("profile", **report)
+    if mode != "stored":
         hub.emit(
-            "batch_test",
-            model=name,
-            micro=size,
-            seconds=times[size],
-            peak_gib=torch.cuda.max_memory_allocated() / 2**30,
+            "kernels",
+            mode=mode,
+            **dense.kernels(eng, source.get(0, True), steps + 1, lr_at(steps + 1)),
         )
-        del m, opt
-    MICRO[name] = min(times, key=times.get)
+    return report
+
+
+def tune(source):
+    stored, compiled, graph = [
+        compare(source, mode) for mode in ("stored", "compiled", "graph")
+    ]
+    delta = max(abs(x - y) for x, y in zip(compiled["losses"], graph["losses"]))
+    baseline = max(abs(x - y) for x, y in zip(compiled["losses"], stored["losses"]))
+    chosen = min([compiled, graph], key=lambda r: r["seconds"])
+    hub.emit(
+        "parity",
+        max_loss_delta=delta,
+        stored_delta=baseline,
+        choice=chosen["mode"],
+        savings_gib=stored["peak_gib"] - compiled["peak_gib"],
+    )
+    assert max(delta, baseline) < 0.001, (delta, baseline)
+    return chosen is graph
 
 
 def await_ready(f):
@@ -177,7 +182,10 @@ class Training:
         self.val_ce = None
         self.meta = SUMMARY["models"][name] = {"milestones": {}}
         self.m = models.make(name, "cuda")
-        self.opt = models.optimizer(self.m, PEAK)
+        self.engine = dense.Dense(
+            self.m, GRAPH and name == models.NAMES[0], PRE and name == models.NAMES[1]
+        )
+        self.opt = self.engine.opt
         self.micro = MICRO[name]
         self.last_bench = -1
 
@@ -215,7 +223,9 @@ class Training:
             torch.equal(t, clone.state_dict()[k])
             for k, t in self.m.state_dict().items()
         )
+        assert all(torch.isfinite(v).all().item() for v in d["model"].values())
         hub.emit("strict_reload", model=self.name, step=self.step)
+        return clone
 
     @torch.no_grad()
     def validate(self, val):
@@ -274,22 +284,33 @@ class Training:
     def run(self, source, val, suite):
         name = self.name
         marks, vals = schedules(BUDGET)
-        steps = 30 if PRE else STEPS
+        sym = name == models.NAMES[0]
+        steps = (60 if sym else 30) if PRE else STEPS
         if PRE:
-            marks, vals = {30: "preflight"}, {30}
+            marks, vals = {steps: "preflight"}, {steps}
         recent = deque(maxlen=20)
         errors = 0
         norms = []
         elapsed = 0.0
         torch.cuda.reset_peak_memory_stats()
         hub.emit("training_start", model=name, micro=self.micro, steps=steps)
+        first = source.get(0, not sym)
+        start = now()
+        self.engine.prime(first)
+        self.meta["prime"] = now() - start
+        hub.emit(
+            "primed",
+            model=name,
+            seconds=self.meta["prime"],
+            graph=self.engine.graph is not None,
+        )
         for step in range(1, steps + 1):
             hub.guard()
             t = now()
-            raw = source.get(step - 1, name == models.NAMES[1])
-            lr = lr_at(step)
+            raw = first if step == 1 else source.get(step - 1, not sym)
+            lr = PEAK if PRE and sym and step > 30 else lr_at(step)
             while True:
-                result = update(self.m, self.opt, raw, self.micro, lr)
+                result = self.engine.update(raw, step, lr)
                 if result is not None:
                     break
                 errors += 1
@@ -298,7 +319,7 @@ class Training:
                     raise RuntimeError("nonfinite preflight")
                 if errors >= 3:
                     raise Stop("nonfinite")
-            loss, grad = result
+            loss, grad = result["loss"], result["grad_norm"]
             self.step = step
             recent.append(loss)
             norms.append(grad)
@@ -309,13 +330,12 @@ class Training:
                 model=name,
                 step=step,
                 tokens=step * BATCH,
-                loss=loss,
+                **result,
                 ma20=sum(recent) / len(recent),
                 lr=lr,
-                grad_norm=grad,
                 tok_per_sec=step * BATCH / elapsed,
                 step_seconds=dt,
-                peak_gib=torch.cuda.max_memory_allocated() / 2**30,
+                peak_gib=self.engine.peak,
                 reserved_gib=torch.cuda.max_memory_reserved() / 2**30,
                 val_ce=self.val_ce,
                 elapsed_s=hub.elapsed(),
@@ -324,7 +344,11 @@ class Training:
             if step in (1, 10, 100, 1000, 10000) or step % 1000 == 0 or PRE:
                 row["sha256"] = source.hashes[step - 1]
             append(self.dir / "log.jsonl", row)
-            if step in (1, 10, steps) or step % 100 == 0:
+            if (
+                step in (1, 10, steps)
+                or step % 100 == 0
+                or (PRE and step in (20, 30, 31, 40, 50))
+            ):
                 hub.emit(
                     "heartbeat", **{k: v for k, v in row.items() if k != "elapsed_s"}
                 )
@@ -336,44 +360,84 @@ class Training:
                 )
                 if PRE:
                     assert max(norms) < 100 and loss < 12, (max(norms), loss)
+            if sym and (
+                step in vals or step in ((1, 30, 31, 45) if PRE else (100, 200, 500))
+            ):
+                state = inline.monitor(self.m, val)
+                hub.emit(
+                    "state",
+                    model=name,
+                    step=step,
+                    loss_orth_raw=result["loss_orth_raw"],
+                    **state,
+                )
+                self.meta["monitor_s"] = state["seconds"]
+            if step == steps:
+                assert next(iter(self.opt.state.values()))["step"].item() == steps
+                if PRE and not sym:
+                    hub.emit(
+                        "profile",
+                        mode="llama",
+                        steps=steps,
+                        tok_per_sec=steps * BATCH / elapsed,
+                        seconds=elapsed / steps,
+                        **self.engine.summary(),
+                    )
+                hub.emit(
+                    "stream_digest",
+                    model=name,
+                    steps=steps,
+                    sha256=hashlib.sha256(
+                        "".join(source.hashes[:steps]).encode()
+                    ).hexdigest(),
+                    shared30=hashlib.sha256(
+                        "".join(source.hashes[:30]).encode()
+                    ).hexdigest(),
+                )
             if step in vals or step % 1000 == 0:
+                tic = now()
                 self.checkpoint(marks.get(step))
-                if PRE:
-                    self.reload()
+                self.meta["checkpoint_s"] = now() - tic
             if step in vals:
                 self.validate(val)
+            if step == steps:
+                tic = now()
+                clone = self.reload()
+                hub.emit("xray_start", model=name, step=step)
+                row = inline.audit(clone, val, await_ready(suite), hub.guard)
+                del clone
+                self.meta["xray_s"] = now() - tic
+                append(self.dir / "audit.jsonl", row)
+                hub.emit("xray_1b", model=name, step=step, preflight=PRE, **row)
             if step in marks:
                 self.benchmark(marks[step], await_ready(suite))
-        self.checkpoint()
+            if step == steps and PRE and not sym:
+                hub.emit(
+                    "kernels",
+                    mode="llama",
+                    **dense.kernels(self.engine, first, steps + 1, lr_at(steps + 1)),
+                )
 
 
 def projection(rate):
     a, b = SUMMARY["models"].values()
-
-    def estimate(budget):
-        n = math.ceil(budget / BATCH)
-        marks, vals = schedules(budget)
-        train = n * (max(a["seconds_per_step"], BATCH / rate) + b["seconds_per_step"])
-        eval_s = sum(
-            len(vals) * m["val"]["seconds"]
-            + len(marks) * m["milestones"]["preflight"]["seconds"]
-            for m in (a, b)
-        )
-        # Include startup, checkpoint I/O and synchronous stop/heartbeat overhead.
-        return round(
-            train
-            + eval_s
-            + SUMMARY["setup_s"]
-            + 2 * n / 25 * 0.35
-            + 2 * (n // 1000 + len(vals)) * 2,
-            2,
-        )
-
-    return {str(b): estimate(b * 10**9) for b in range(1, 6)}
+    parts = dict(
+        setup=SUMMARY["setup_s"],
+        prime=a["prime"] + b["prime"],
+        sym=STEPS * max(a["seconds_per_step"], BATCH / rate),
+        llama=STEPS * b["seconds_per_step"],
+        validation=6 * sum(x["val"]["seconds"] for x in (a, b)),
+        benchmarks=3 * sum(x["milestones"]["preflight"]["seconds"] for x in (a, b)),
+        xray=sum(x["xray_s"] for x in (a, b)),
+        monitors=9 * a["monitor_s"],
+        checkpoints=13 * sum(x["checkpoint_s"] for x in (a, b)),
+        polls=2 * STEPS / 25 * 0.35,
+    )
+    return dict(**parts, total=sum(parts.values()))
 
 
 def main():
-    global current, suite
+    global current, suite, GRAPH
     hub.emit(
         "boot",
         torch=torch.__version__,
@@ -386,9 +450,11 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_num_threads(2)
+    assert triton.__version__ == "3.5.0"
+    assert torch.version.cuda == "13.0"
     stream.tokenizer()
     if PRE:
-        probe = Hub("a2-5b-probe")
+        probe = Hub("a2-1b-probe")
         assert probe.post("/report", dict(event="probe"))["stop"]
         hub.emit("probe_pass")
     train, held = stream.shards()
@@ -397,14 +463,19 @@ def main():
     )
     pool = ThreadPoolExecutor(2)
     future = pool.submit(stream.validation, held)
-    source = stream.Stream(train, 31 if PRE else STEPS)
+    source = stream.Stream(train, 60 if PRE else STEPS)
     suite = pool.submit(lambda: bench.prepare(future.result()))
     if PRE:
         restore = trace_launches()
         for name in models.NAMES:
             hub.emit("verify", model=name, **models.verify(models.make(name, "cuda")))
         restore()
+        hub.emit("remat_vjp", errors=decorr.verify("cuda"))
     val = await_ready(future)
+    assert (
+        held.endswith("/013_00000.parquet")
+        and stream.digest(val) == inline.xray_5b.VAL_SHA
+    )
     hub.emit("validation_ready", blocks=len(val), sha256=stream.digest(val))
     if PRE:
         while source.queue.qsize() < 31:
@@ -416,15 +487,13 @@ def main():
             time.sleep(0.2)
         assert source.rate > 0
         hub.emit("stream", tok_per_sec=source.rate)
+    SUMMARY["setup_s"] = hub.elapsed()
+    if PRE:
+        GRAPH = tune(source)
     for name in models.NAMES:
         hub.check()
-        if PRE:
-            tune(name, source.get(0, True))
-        gc.collect()
-        torch.cuda.empty_cache()
+        clear()
         current = Training(name)
-        if name == models.NAMES[0]:
-            SUMMARY["setup_s"] = hub.elapsed()
         current.run(source, val, suite)
         current = None
     if PRE:
@@ -438,6 +507,7 @@ def main():
             peak_lr=PEAK,
             hashes_match=30,
             graph_breaks=0,
+            graph=GRAPH,
             stream_rate=source.rate,
         )
     save_summary("done")
@@ -451,26 +521,14 @@ if __name__ == "__main__":
     hub = Hub(os.environ["RUN_ID"])
     threading.Thread(target=hub.watchdog, daemon=True).start()
     try:
-        main()
+        with torch.cuda.stream(torch.cuda.Stream()):
+            main()
     except Stop as e:
         SUMMARY["stop"] = str(e)
         if current is not None and current.step:
             current.checkpoint("stop")
         save_summary("stopped")
-        if (
-            not PRE
-            and current
-            and current.step
-            and current.last_bench != current.step
-            and str(e) == "remote stop"
-            and suite.done()
-            and hub.elapsed() < hub.limit - 240
-        ):
-            try:
-                current.benchmark("stop", suite.result(), True)
-            except Exception:
-                traceback.print_exc()
-        save_summary("stopped")
+
         print("STOP", e, flush=True)
     except Exception as e:
         traceback.print_exc()

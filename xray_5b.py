@@ -553,8 +553,8 @@ def audit(label, m, x, r):
     save("state_" + label, summarize_states(spectra))
 
 
-def prompts(val):
-    meta, examples = bench.prepare(val)
+def prompts(val, data=None):
+    meta, examples = bench.prepare(val) if data is None else data
     groups = defaultdict(list)
     texts = iter(next(bench.CACHE.glob("LAMBADA_*")).read_text().splitlines())
     enc = bench.tokenizer()

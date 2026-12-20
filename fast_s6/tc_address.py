@@ -24,6 +24,9 @@ def _tile(
     R: tl.constexpr,
     BACK: tl.constexpr,
     SHARDS: tl.constexpr = 0,
+    SR=None,
+    SI=None,
+    SampleAt=None,
     Gain=None,
     Offset=None,
     DGain=None,
@@ -71,6 +74,12 @@ def _tile(
         else:
             ga = tl.load(K0 + dst).to(tl.float32)
             gb = tl.load(K1 + dst).to(tl.float32)
+            if SR is not None:
+                # Sparse cotangent from the lag loss, no full-size scatter.
+                off = ((t[:, None] // 64) * H + h) * 128 + j[None, :]
+                ok = (t[:, None] % 64) == tl.load(SampleAt)
+                ga += tl.load(SR + off, ok, 0.0).to(tl.float32)
+                gb += tl.load(SI + off, ok, 0.0).to(tl.float32)
         proj = tl.sum(a * ga + b * gb, 1)
         du = (ga - proj[:, None] * a) * r[:, None]
         dv = (gb - proj[:, None] * b) * r[:, None]
@@ -128,16 +137,39 @@ def _normalize(
     R: tl.constexpr,
     BACK: tl.constexpr,
     SHARDS: tl.constexpr = 0,
+    SR=None,
+    SI=None,
+    SampleAt=None,
 ):
     # Keep tile indexing separate. This shortens register lifetimes in the
     # one-warp SM90 VJP with the PyTorch 25.11 Triton compiler.
-    _tile(tl.program_id(0), Z, B, K, Q0, Q1, K0, K1, DZ, DB, DK, N, H, R, BACK, SHARDS)
+    _tile(
+        tl.program_id(0),
+        Z,
+        B,
+        K,
+        Q0,
+        Q1,
+        K0,
+        K1,
+        DZ,
+        DB,
+        DK,
+        N,
+        H,
+        R,
+        BACK,
+        SHARDS,
+        SR,
+        SI,
+        SampleAt,
+    )
 
 
 FORWARD = (16, 8)
 
 
-@torch.library.custom_op("fs6::address", mutates_args=())
+@torch.library.custom_op("s11::address", mutates_args=())
 def address(z: Tensor, bias: Tensor | None, kappa: Tensor | None) -> list[Tensor]:
     h, _, n, _ = z.shape
     out = _fake(z, bias, kappa)
@@ -156,12 +188,16 @@ def _fake(z, bias, kappa):
 
 
 # The benchmark can replay the original (16, 4, 0) reduction for comparison.
-VJP = (4, 1, 32)
+VJP = (4, 1, 0)
 
 
-@torch.library.custom_op("fs6::address_grad", mutates_args=())
+@torch.library.custom_op("s11::address_grad", mutates_args=())
 def _grad(
-    z: Tensor, bias: Tensor | None, kappa: Tensor | None, grad: list[Tensor]
+    z: Tensor,
+    bias: Tensor | None,
+    kappa: Tensor | None,
+    grad: list[Tensor],
+    offset: Tensor | None = None,
 ) -> list[Tensor]:
     h, _, n, _ = z.shape
     r, warps, shards = VJP if bias is not None else (8, 4, 0)
@@ -175,7 +211,7 @@ def _grad(
         z,
         bias,
         kappa,
-        *(x.contiguous() for x in grad),
+        *(x.contiguous() for x in grad[:4]),
         dz,
         db,
         dk,
@@ -184,13 +220,16 @@ def _grad(
         r,
         True,
         shards,
+        grad[4].contiguous() if len(grad) > 4 else None,
+        grad[5].contiguous() if len(grad) > 4 else None,
+        offset,
         num_warps=warps,
     )
     return [dz] if bias is None else [dz, db.sum(2), dk.sum((0, 2))]
 
 
 @_grad.register_fake
-def _fake_grad(z, bias, kappa, grad):
+def _fake_grad(z, bias, kappa, grad, offset=None):
     return (
         [torch.empty_like(z)]
         if bias is None

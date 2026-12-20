@@ -4,7 +4,8 @@ import torch
 from torch.nn import functional as F
 
 from fast_common.common_ops import native_fusions, swiglu
-from fast_common.fast_wy_scan import wy_scan
+from fast_s6_extreme.wy import wy_scan
+from decorr import remat_sampled, baseline, penalty, mask_weights
 from fast_common.tc_rms import rms
 
 from .head import head
@@ -14,7 +15,7 @@ def norm(x, module):
     return rms(x.contiguous(), module.weight)
 
 
-from .tc_address import _grad, address
+from .tc_address import address
 from .tc_center import center_shift
 from .tc_k0v0_conv import anchor
 from .tc_s6_controls import controls
@@ -25,35 +26,7 @@ def lift(a, w):
     return torch.bmm(a.view(h, 2 * n, 64), w.to(a.dtype)).view(h, 2, n, 256)
 
 
-@torch.library.custom_op("fs6::remat", mutates_args=())
-def remat(
-    a: torch.Tensor, w: torch.Tensor, b: torch.Tensor, k: torch.Tensor
-) -> list[torch.Tensor]:
-    return address(lift(a, w), b, k)
-
-
-@remat.register_fake
-def _fake(a, w, b, k):
-    return [a.new_empty((a.size(2), a.size(0), 128)) for _ in range(4)]
-
-
-def _setup(ctx, inputs, output):
-    ctx.save_for_backward(*inputs)
-
-
-def _back(ctx, grad):
-    a, w, b, k = ctx.saved_tensors
-    dz, db, dk = _grad(lift(a, w), b, k, grad)
-    dz = dz.flatten(1, 2)
-    da = torch.bmm(dz, w.to(a.dtype).transpose(1, 2)).view_as(a)
-    dw = torch.bmm(a.flatten(1, 2).transpose(1, 2), dz).to(w.dtype)
-    return da, dw, db, dk
-
-
-remat.register_autograd(_back, setup_context=_setup)
-
-
-def block(m, x, start, k0, v0):
+def block(m, x, start, k0, v0, offset=None, recompute=True):
     b, t, d = x.shape
     p = m.physics
     h = p.h
@@ -81,7 +54,11 @@ def block(m, x, start, k0, v0):
     a, mask = center_shift(
         p0, m.gamma, m.eta, m.center_norm.weight, shift.float() + m.shift_bias, t, start
     )
-    planes = remat(a, p.k_lift, p.addr_bias, p.kappa)
+    if offset is None:
+        planes = address(lift(a, p.k_lift), p.addr_bias, p.kappa)
+    else:
+        op = remat_sampled if recompute else baseline
+        *planes, sr, si = op(a, p.k_lift, p.addr_bias, p.kappa, offset)
     qk = tuple(z.view(b, t, h, 128) for z in planes)
 
     y = wy_scan(
@@ -93,13 +70,29 @@ def block(m, x, start, k0, v0):
         raw_output=True,
     )
     x = x + m.out(head(*y, gate, m.out_norm.weight))
-    width = m.down.in_features
-    up, down = m.up.weight, m.down.weight
-    pad = (-width) % 64
-    if pad:
-        up = F.pad(up.view(2, width, d), (0, 0, 0, pad)).flatten(0, 1)
-        down = F.pad(down, (0, pad))
-    return x + F.linear(swiglu(F.linear(norm(x, m.ff_norm), up)), down)
+    x = x + m.down(swiglu(m.up(norm(x, m.ff_norm))))
+    return x if offset is None else (x, sr, si)
+
+
+def regularized(model, ids, start, valid, offset, recompute=True, mark=None):
+    x = model.embed(ids).bfloat16()
+    k0 = model.k0[1](norm(x, model.k0[0]))
+    v0 = model.v0[1](norm(x, model.v0[0]))
+    samples = []
+    for m in model.blocks:
+        x, sr, si = model.compiled_block(m, x, start, k0, v0, offset, recompute)
+        samples.append((sr, si))
+    mark("trunk")
+
+    def pack(xs):
+        return torch.stack(xs, 1).view(ids.size(0), ids.size(1) // 64, -1, 128)
+
+    result = (
+        norm(x, model.final_norm),
+        penalty(*map(pack, zip(*samples)), mask_weights(ids, start, valid, offset)),
+    )
+    mark("decorr")
+    return result
 
 
 def hidden(model, x, start=None):
